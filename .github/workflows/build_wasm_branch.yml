@@ -1,10 +1,11 @@
-name: Build wasm branch
+name: Build WASM branches + Spider translation
 
 on:
   push:
-    branches: [ "master" ]
+    branches: ["master"]
   pull_request:
-    branches: [ "master" ]
+    branches: ["master"]
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -12,35 +13,57 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 120
 
     strategy:
       matrix:
         node-version: [18.x]
 
-    # Prevent SIMD auto-vectorization after removing explicit SIMD opt-ins.
+    # Keep Emscripten's automatic vectorizers off. Explicit -msimd128 and
+    # other unsupported opt-ins are removed from the project's build scripts below.
     env:
       EMCC_CFLAGS: "-fno-vectorize -fno-slp-vectorize"
 
     steps:
       - name: Checkout master branch
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
-          # Avoid the malformed libs/gl4es gitlink in this fork's .gitmodules.
           submodules: false
 
-      - name: Use Node.js ${{ matrix.node-version }}
-        uses: actions/setup-node@v4
+      # This fork has a libs/gl4es gitlink but no matching .gitmodules entry.
+      # Add the missing URL locally so checkout's post-job submodule cleanup
+      # does not emit the "No url found" / exit 128 warning. Do not initialize it.
+      - name: Repair missing GL4ES submodule metadata for this runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          if git ls-files --stage -- libs/gl4es | grep -q '^160000 '; then
+            git config -f .gitmodules submodule.gl4es.path libs/gl4es
+            git config -f .gitmodules submodule.gl4es.url https://github.com/ptitSeb/gl4es.git
+            git config --local submodule.gl4es.url https://github.com/ptitSeb/gl4es.git
+          fi
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node-version }}
+          package-manager-cache: false
+
+      - name: Install build and WASM inspection tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y git cmake build-essential python3 wabt pkg-config libssl-dev
 
       - name: Remove Spider-unsupported WebAssembly feature opt-ins
         shell: bash
         run: |
           set -euo pipefail
 
-          # Strip proposal-enabling flags only. Spider supports bulk-memory,
-          # sign-extension, saturating conversions, and basic reference/table
-          # operators, so those are intentionally left enabled.
+          # Strip only explicit opt-ins for features Spider's current lifter
+          # does not implement. Keep bulk-memory, sign-extension, saturating
+          # conversions, and basic reference/table operations enabled.
           while IFS= read -r -d '' file; do
             sed -i \
               -e 's/-msimd128//g' \
@@ -61,35 +84,134 @@ jobs:
               -print0
           )
 
-          echo "Checking no unsupported opt-ins remain..."
+          echo "Checking that unsupported feature opt-ins were removed..."
           if grep -nRE \
             --include='*.sh' --include='*.cmake' --include='CMakeLists.txt' \
             -- '-msimd128|-mrelaxed-simd|-matomics|-pthread|-fwasm-exceptions|-mexception-handling|-mtail-call|-mmemory64|USE_PTHREADS=1|WASM_EXCEPTIONS=1|MEMORY64=1' \
             .; then
-            echo "An unsupported feature opt-in remains."
+            echo "An unsupported feature opt-in remains in a build file."
             exit 1
           fi
 
-      - name: Build to emscripten WASM and JS
+      - name: Build browser Emscripten WASM and JS
+        id: browser-build
+        shell: bash
         run: |
-          sudo apt install git cmake build-essential python3
+          set -euo pipefail
           ./setup-build.sh
+          test -s web-emscripten-wasm/bin/srb2.wasm
 
-      - name: Push to wasm branch
-        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+      - name: Build Node.js Emscripten WASM and JS
+        id: node-build
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./setup-build.sh
+          ./build-wasm-node.sh
+          test -s web-emscripten-wasm-node/bin/srb2.wasm
+
+      - name: Audit browser WASM features
+        id: wasm-audit
+        if: always() && steps.browser-build.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          wasm="web-emscripten-wasm/bin/srb2.wasm"
+          wat="$RUNNER_TEMP/srb2.wat"
+          report="spider-feature-report.txt"
+
+          wasm2wat --enable-all "$wasm" -o "$wat"
+
+          count_matches() {
+            local pattern="$1"
+            local matches
+            matches=$(grep -Eo "$pattern" "$wat" || true)
+            if [ -z "$matches" ]; then
+              echo 0
+            else
+              printf '%s\n' "$matches" | wc -l | tr -d ' '
+            fi
+          }
+
+          {
+            echo "WASM: $wasm"
+            echo "Size: $(stat -c '%s bytes' "$wasm")"
+            echo
+            printf 'SIMD/V128: %s\n' "$(count_matches 'v128|i8x16|i16x8|i32x4|i64x2|f32x4|f64x2')"
+            printf 'Atomics: %s\n' "$(count_matches 'atomic')"
+            printf 'Exception handling: %s\n' "$(count_matches 'try_table|throw|catch|delegate')"
+            printf 'Tail-call operators: %s\n' "$(count_matches 'return_call')"
+            printf 'Reference/table operators: %s\n' "$(count_matches 'ref\.null|ref\.func|ref\.is_null|table\.(get|set|grow|size|fill|copy|init)')"
+            printf 'Bulk-memory operators: %s\n' "$(count_matches 'memory\.(copy|fill|init)|data\.drop|elem\.drop')"
+          } | tee "$report"
+
+          if grep -Eq 'v128|i8x16|i16x8|i32x4|i64x2|f32x4|f64x2' "$wat"; then
+            echo "SIMD instructions remain in the browser WASM; Spider will not be run on this binary."
+            exit 1
+          fi
+
+      - name: Set up stable Rust toolchain for Spider
+        if: steps.browser-build.outcome == 'success'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Spider CLI
+        if: steps.browser-build.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo install --branch stable --git https://github.com/SovereignSatellite/Spider spider-cli
+          spider-cli --help
+
+      - name: Translate browser WASM with Spider
+        id: spider
+        if: steps.browser-build.outcome == 'success'
+        shell: bash
+        run: |
+          set -uo pipefail
+          wasm="web-emscripten-wasm/bin/srb2.wasm"
+          output="srb2.generated.luau"
+          log="spider-errors.log"
+
+          rm -f "$output" "$log"
+          if spider-cli "$wasm" > "$output" 2> "$log"; then
+            if [ ! -s "$output" ]; then
+              echo "Spider returned success but produced an empty Luau file."
+              cat "$log" || true
+              exit 1
+            fi
+            echo "Generated Luau: $(stat -c '%s bytes' "$output")"
+          else
+            status=$?
+            echo "Spider failed with exit code $status"
+            cat "$log" || true
+            exit "$status"
+          fi
+
+      # Keep the existing branch deployments. These run even if Spider rejects
+      # the binary, as long as the corresponding WASM build succeeded.
+      - name: Push browser build to wasm branch
+        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/master' && steps.browser-build.outcome == 'success'
         uses: JamesIves/github-pages-deploy-action@v4
         with:
           folder: web-emscripten-wasm/bin
           branch: wasm
 
-      - name: Build to emscripten node js WASM and JS
-        run: |
-          ./setup-build.sh
-          ./build-wasm-node.sh
-
-      - name: Push to wasm-node branch
-        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+      - name: Push Node.js build to wasm-node branch
+        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/master' && steps.node-build.outcome == 'success'
         uses: JamesIves/github-pages-deploy-action@v4
         with:
           folder: web-emscripten-wasm-node/bin
           branch: wasm-node
+
+      - name: Upload WASM, Luau output, and diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: srb2-spider-compatibility-test
+          if-no-files-found: warn
+          path: |
+            web-emscripten-wasm/bin/srb2.wasm
+            web-emscripten-wasm-node/bin/srb2.wasm
+            srb2.generated.luau
+            spider-errors.log
+            spider-feature-report.txt
