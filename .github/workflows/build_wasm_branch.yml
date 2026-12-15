@@ -1,11 +1,11 @@
-
-name: Build wasm branch
+name: Build WASM branches (Spider compatibility test)
 
 on:
   push:
     branches: [ "master" ]
   pull_request:
     branches: [ "master" ]
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -13,42 +13,152 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    
+    timeout-minutes: 120
+
+    # Emscripten appends EMCC_CFLAGS to each emcc/em++ invocation. These
+    # negative flags therefore come after the upstream script's -msimd128
+    # flags and disable the features we are deliberately avoiding for Spider.
+    env:
+      EMCC_CFLAGS: >-
+        -mno-simd128
+        -mno-relaxed-simd
+        -fno-vectorize
+        -fno-slp-vectorize
+        -mno-bulk-memory
+        -mno-bulk-memory-opt
+        -mno-sign-ext
+        -mno-nontrapping-fptoint
+
     strategy:
       matrix:
-        node-version: [18.x] # Updated to 18 (16 is End-of-Life)
+        node-version: [18.x]
 
     steps:
-      - name: Checkout master branch 🛎️
+      - name: Checkout master branch
         uses: actions/checkout@v4
 
-      - name: Use Node.js ${{ matrix.node-version }} ⚙️
+      - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node-version }}
 
-      - name: Build to emscripten WASM and JS.
+      - name: Install build and WASM inspection tools
         run: |
-          sudo apt install git cmake build-essential python3
-          ./setup-build.sh
+          sudo apt-get update
+          sudo apt-get install -y git cmake build-essential python3 wabt pkg-config libssl-dev
 
-      - name: Push to wasm branch
-        # Only deploy when pushing to master, not on Pull Requests
+      - name: Build browser Emscripten WASM and JS
+        run: |
+          set -euxo pipefail
+          ./setup-build.sh
+          test -s web-emscripten-wasm/bin/srb2.wasm
+
+      - name: Deploy browser build to wasm branch
         if: github.event_name == 'push' && github.ref == 'refs/heads/master'
         uses: JamesIves/github-pages-deploy-action@v4
         with:
           folder: web-emscripten-wasm/bin
           branch: wasm
 
-      - name: Build to emscripten node js WASM and JS.
+      - name: Build Node.js Emscripten WASM and JS
         run: |
+          set -euxo pipefail
           ./setup-build.sh
           ./build-wasm-node.sh
+          test -s web-emscripten-wasm-node/bin/srb2.wasm
 
-      - name: Push to wasm-node branch
-        # Only deploy when pushing to master, not on Pull Requests
+      - name: Deploy Node.js build to wasm-node branch
         if: github.event_name == 'push' && github.ref == 'refs/heads/master'
         uses: JamesIves/github-pages-deploy-action@v4
         with:
           folder: web-emscripten-wasm-node/bin
           branch: wasm-node
+
+      - name: Audit emitted WASM instructions
+        id: wasm-audit
+        shell: bash
+        run: |
+          set -euo pipefail
+          wasm="web-emscripten-wasm/bin/srb2.wasm"
+          wat="$RUNNER_TEMP/srb2.wat"
+          report="spider-feature-report.txt"
+
+          wasm2wat --enable-all "$wasm" -o "$wat"
+
+          count_matches() {
+            local pattern="$1"
+            local matches
+            matches=$(grep -Eo "$pattern" "$wat" || true)
+            if [ -z "$matches" ]; then
+              echo 0
+            else
+              printf '%s\n' "$matches" | wc -l | tr -d ' '
+            fi
+          }
+
+          {
+            echo "WASM: $wasm"
+            echo "Size: $(stat -c '%s bytes' "$wasm")"
+            echo
+            echo "Feature instruction counts (zero is preferred for these compatibility candidates):"
+            printf 'SIMD/V128: %s\n' "$(count_matches 'v128|i8x16|i16x8|i32x4|i64x2|f32x4|f64x2')"
+            printf 'Bulk memory: %s\n' "$(count_matches 'memory\.copy|memory\.fill|memory\.init|data\.drop|elem\.drop|table\.init|table\.copy|table\.grow|table\.size|table\.fill')"
+            printf 'Sign-extension ops: %s\n' "$(count_matches 'i32\.extend8_s|i32\.extend16_s|i64\.extend8_s|i64\.extend16_s|i64\.extend32_s')"
+            printf 'Saturating float-to-int: %s\n' "$(count_matches 'i32\.trunc_sat|i64\.trunc_sat')"
+            printf 'Atomics: %s\n' "$(count_matches 'atomic')"
+            printf 'Exception handling: %s\n' "$(count_matches 'try_table|throw|catch|delegate')"
+            printf 'Reference-type operators: %s\n' "$(count_matches 'ref\.null|ref\.func|ref\.is_null|table\.get|table\.set')"
+            printf 'Tail-call operators: %s\n' "$(count_matches 'return_call')"
+          } | tee "$report"
+
+          echo "report=$report" >> "$GITHUB_OUTPUT"
+
+      - name: Set up stable Rust toolchain for Spider
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Spider CLI
+        run: |
+          set -euxo pipefail
+          cargo install --branch stable --git https://github.com/SovereignSatellite/Spider spider-cli
+          spider-cli --help
+
+      - name: Translate browser WASM with Spider
+        id: spider
+        shell: bash
+        run: |
+          set -uo pipefail
+          wasm="web-emscripten-wasm/bin/srb2.wasm"
+          output="srb2.generated.luau"
+          log="spider-errors.log"
+
+          rm -f "$output" "$log"
+          set +e
+          spider-cli "$wasm" > "$output" 2> "$log"
+          status=$?
+          set -e
+
+          echo "exit_code=$status" >> "$GITHUB_OUTPUT"
+          echo "Spider exit code: $status"
+          if [ -s "$output" ]; then
+            echo "Generated Luau size: $(stat -c '%s bytes' "$output")"
+          else
+            echo "Spider did not produce a nonempty Luau file."
+          fi
+          cat "$log" || true
+
+          if [ "$status" -ne 0 ] || [ ! -s "$output" ]; then
+            exit 1
+          fi
+
+      - name: Upload WASM, Luau output, and diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: srb2-spider-compatibility-test
+          if-no-files-found: warn
+          path: |
+            web-emscripten-wasm/bin/srb2.wasm
+            web-emscripten-wasm-node/bin/srb2.wasm
+            srb2.generated.luau
+            spider-errors.log
+            spider-feature-report.txt
