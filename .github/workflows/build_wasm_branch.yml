@@ -173,7 +173,7 @@ jobs:
           log="spider-errors.log"
 
           rm -f "$output" "$log"
-          if spider-cli "$wasm" > "$output" 2> "$log"; then
+          if spider-cli compile "$wasm" --source web-assembly --target luau > "$output" 2> "$log"; then
             if [ ! -s "$output" ]; then
               echo "Spider returned success but produced an empty Luau file."
               cat "$log" || true
