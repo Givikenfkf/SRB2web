@@ -12,17 +12,34 @@ permissions:
 
 jobs:
   build:
+    name: build (${{ matrix.variant }})
     runs-on: ubuntu-latest
     timeout-minutes: 120
 
+    # Spider can only translate functions with fewer than 65,535 basic blocks.
+    # Three builds run side by side so one run tells us which settings fit:
+    #   default       = your current settings (plus function names for diagnostics)
+    #   os-noinline   = -Os, only inline functions marked `inline`
+    #   o1-noinline   = -O1, only inline functions marked `inline`
     strategy:
+      fail-fast: false
       matrix:
-        node-version: [18.x]
+        variant: [default, os-noinline, o1-noinline]
+        include:
+          - variant: default
+            opt: ""
+            cflags: "-fno-vectorize -fno-slp-vectorize --profiling-funcs"
+          - variant: os-noinline
+            opt: "-Os"
+            cflags: "-fno-vectorize -fno-slp-vectorize -Os -fno-inline-functions --profiling-funcs"
+          - variant: o1-noinline
+            opt: "-O1"
+            cflags: "-fno-vectorize -fno-slp-vectorize -O1 -fno-inline-functions --profiling-funcs"
 
     # Keep Emscripten's automatic vectorizers off. Explicit -msimd128 and
     # other unsupported opt-ins are removed from the project's build scripts below.
     env:
-      EMCC_CFLAGS: "-fno-vectorize -fno-slp-vectorize"
+      EMCC_CFLAGS: ${{ matrix.cflags }}
 
     steps:
       - name: Checkout master branch
@@ -46,7 +63,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: ${{ matrix.node-version }}
+          node-version: 18.x
           package-manager-cache: false
 
       - name: Install build and WASM inspection tools
@@ -93,6 +110,35 @@ jobs:
             exit 1
           fi
 
+      # For the non-default variants, force the optimization level in the
+      # project's own build files too, in case EMCC_CFLAGS ends up earlier on
+      # the command line than a hard-coded -O3.
+      - name: Apply optimization level for this variant
+        if: matrix.opt != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          while IFS= read -r -d '' file; do
+            sed -i -E "s/-O[0-3sz]([[:space:]\"';)]|$)/${{ matrix.opt }}\1/g" "$file"
+          done < <(
+            find . -path './.git' -prune -o -type f \
+              \( -name '*.sh' -o -name '*.cmake' -o -name 'CMakeLists.txt' \) \
+              -print0
+          )
+
+      - name: Record optimization and memory flags found in build files
+        shell: bash
+        run: |
+          {
+            echo "variant: ${{ matrix.variant }}"
+            echo "EMCC_CFLAGS: $EMCC_CFLAGS"
+            echo
+            echo "Flags found in build files:"
+            grep -RhoE --include='*.sh' --include='*.cmake' --include='CMakeLists.txt' \
+              -- '-O[0-3sz]\b|-flto[^ ]*|-s[[:space:]]*[A-Z_]+=[^ ")]*|CMAKE_BUILD_TYPE[^ ]*' . \
+              | sort | uniq -c | sort -rn | head -80 || true
+          } | tee build-flags.txt
+
       - name: Build browser Emscripten WASM and JS
         id: browser-build
         shell: bash
@@ -103,12 +149,121 @@ jobs:
 
       - name: Build Node.js Emscripten WASM and JS
         id: node-build
+        if: matrix.variant == 'default'
         shell: bash
         run: |
           set -euo pipefail
           ./setup-build.sh
           ./build-wasm-node.sh
           test -s web-emscripten-wasm-node/bin/srb2.wasm
+
+      # Lists the biggest functions in the wasm. Spider panics when ONE function
+      # has more than 65,535 basic blocks, so the top entries here are the cause.
+      - name: List oversized functions
+        id: big-funcs
+        if: always() && steps.browser-build.outcome == 'success'
+        shell: bash
+        run: |
+          set -uo pipefail
+          python3 - web-emscripten-wasm/bin/srb2.wasm big-functions.txt <<'PY'
+          import sys
+
+          path, out_path = sys.argv[1], sys.argv[2]
+
+
+          class R:
+              def __init__(self, b, p=0):
+                  self.b, self.p = b, p
+
+              def byte(self):
+                  v = self.b[self.p]
+                  self.p += 1
+                  return v
+
+              def leb(self):
+                  r = s = 0
+                  while True:
+                      x = self.byte()
+                      r |= (x & 0x7F) << s
+                      s += 7
+                      if not x & 0x80:
+                          return r
+
+              def name(self):
+                  n = self.leb()
+                  v = self.b[self.p:self.p + n].decode("utf-8", "replace")
+                  self.p += n
+                  return v
+
+
+          b = open(path, "rb").read()
+          r = R(b, 8)
+          imported = 0
+          bodies = []
+          names = {}
+          while r.p < len(b):
+              sid = r.byte()
+              size = r.leb()
+              end = r.p + size
+              s = R(b, r.p)
+              if sid == 2:
+                  for _ in range(s.leb()):
+                      s.name()
+                      s.name()
+                      kind = s.byte()
+                      if kind == 0:
+                          s.leb()
+                          imported += 1
+                      elif kind == 1:
+                          s.byte()
+                          f = s.byte()
+                          s.leb()
+                          if f & 1:
+                              s.leb()
+                      elif kind == 2:
+                          f = s.byte()
+                          s.leb()
+                          if f & 1:
+                              s.leb()
+                      elif kind == 3:
+                          s.byte()
+                          s.byte()
+              elif sid == 7:
+                  for _ in range(s.leb()):
+                      nm = s.name()
+                      kind = s.byte()
+                      idx = s.leb()
+                      if kind == 0:
+                          names.setdefault(idx, nm)
+              elif sid == 10:
+                  for i in range(s.leb()):
+                      bsize = s.leb()
+                      bodies.append((bsize, imported + i))
+                      s.p += bsize
+              elif sid == 0:
+                  if s.name() == "name":
+                      while s.p < end:
+                          sub = s.byte()
+                          ssize = s.leb()
+                          sub_end = s.p + ssize
+                          if sub == 1:
+                              for _ in range(s.leb()):
+                                  idx = s.leb()
+                                  names[idx] = s.name()
+                          s.p = sub_end
+              r.p = end
+
+          bodies.sort(reverse=True)
+          total = sum(sz for sz, _ in bodies)
+          lines = [f"{path}: {len(bodies)} functions, {total / 1e6:.1f} MB of code, "
+                   f"{len(b) / 1e6:.1f} MB file", f"{'bytes':>10}  {'func#':>6}  name"]
+          for sz, idx in bodies[:30]:
+              flag = "  <-- likely over Spider's limit" if sz > 100000 else ""
+              lines.append(f"{sz:>10,}  {idx:>6}  {names.get(idx, '(no name)')}{flag}")
+          text = "\n".join(lines)
+          print(text)
+          open(out_path, "w").write(text + "\n")
+          PY
 
       - name: Audit browser WASM features
         id: wasm-audit
@@ -154,13 +309,20 @@ jobs:
         if: steps.browser-build.outcome == 'success'
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install Spider CLI
+      - name: Cache Spider CLI
         if: steps.browser-build.outcome == 'success'
+        id: spider-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/spider-cli
+          key: spider-cli-stable-${{ runner.os }}-v1
+
+      - name: Install Spider CLI
+        if: steps.browser-build.outcome == 'success' && steps.spider-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
           cargo install --branch stable --git https://github.com/SovereignSatellite/Spider spider-cli
-          spider-cli --help
 
       - name: Translate browser WASM with Spider
         id: spider
@@ -169,11 +331,18 @@ jobs:
         run: |
           set -uo pipefail
           wasm="web-emscripten-wasm/bin/srb2.wasm"
+          spider_in="$RUNNER_TEMP/srb2.spider.wasm"
           output="srb2.generated.luau"
           log="spider-errors.log"
 
+          # Spider doesn't need the name section; strip a copy (the original,
+          # with names, stays untouched for the wasm branch and diagnostics).
+          cp "$wasm" "$spider_in"
+          wasm-strip "$spider_in" || cp "$wasm" "$spider_in"
+
           rm -f "$output" "$log"
-          if spider-cli compile "$wasm" --source web-assembly --target luau > "$output" 2> "$log"; then
+          export RUST_BACKTRACE=1
+          if spider-cli compile "$spider_in" --source web-assembly --target luau > "$output" 2> "$log"; then
             if [ ! -s "$output" ]; then
               echo "Spider returned success but produced an empty Luau file."
               cat "$log" || true
@@ -184,20 +353,41 @@ jobs:
             status=$?
             echo "Spider failed with exit code $status"
             cat "$log" || true
+            if grep -q 'PosOverflow' "$log"; then
+              echo
+              echo "A single function has more than 65,535 basic blocks (Spider's limit)."
+              echo "See big-functions.txt: the top entries are the functions that are too big."
+            fi
             exit "$status"
           fi
 
-      # Keep the existing branch deployments. These run even if Spider rejects
-      # the binary, as long as the corresponding WASM build succeeded.
+      - name: Write job summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## Variant: ${{ matrix.variant }}"
+            echo
+            echo "- browser build: \`${{ steps.browser-build.outcome }}\`"
+            echo "- Spider: \`${{ steps.spider.outcome }}\`"
+            echo
+            echo '```'
+            cat big-functions.txt 2>/dev/null | head -20 || echo "(no function list)"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Keep the existing branch deployments, only from the default variant.
+      # These run even if Spider rejects the binary, as long as the
+      # corresponding WASM build succeeded.
       - name: Push browser build to wasm branch
-        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/master' && steps.browser-build.outcome == 'success'
+        if: always() && matrix.variant == 'default' && github.event_name == 'push' && github.ref == 'refs/heads/master' && steps.browser-build.outcome == 'success'
         uses: JamesIves/github-pages-deploy-action@v4
         with:
           folder: web-emscripten-wasm/bin
           branch: wasm
 
       - name: Push Node.js build to wasm-node branch
-        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/master' && steps.node-build.outcome == 'success'
+        if: always() && matrix.variant == 'default' && github.event_name == 'push' && github.ref == 'refs/heads/master' && steps.node-build.outcome == 'success'
         uses: JamesIves/github-pages-deploy-action@v4
         with:
           folder: web-emscripten-wasm-node/bin
@@ -207,7 +397,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: srb2-spider-compatibility-test
+          name: srb2-spider-${{ matrix.variant }}
           if-no-files-found: warn
           path: |
             web-emscripten-wasm/bin/srb2.wasm
@@ -215,3 +405,5 @@ jobs:
             srb2.generated.luau
             spider-errors.log
             spider-feature-report.txt
+            big-functions.txt
+            build-flags.txt
