@@ -16,29 +16,30 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
 
-    # Spider can only translate functions with fewer than 65,535 basic blocks.
-    # Your build uses -flto -O3, which merges code into giant functions, so three
-    # builds run side by side and one run tells us which settings fit:
-    #   default            = your current settings (plus function names for diagnostics)
-    #   nolto              = same, but with -flto removed
+    # Results so far: with -flto/-O3 (default) and with only -flto removed, Spider's
+    # lifter rejects a function with >65,535 basic blocks. With -Os and no
+    # inlining it gets further, then hits the Luau emitter's stack limit, which
+    # the "Build patched Spider CLI" step below raises.
+    #   default            = your normal site build (Spider failing here is allowed)
     #   nolto-os-noinline  = -flto removed, -Os, only inline functions marked `inline`
+    #   nolto-o1-noinline  = -flto removed, -O1, only inline functions marked `inline`
     strategy:
       fail-fast: false
       matrix:
-        variant: [default, nolto, nolto-os-noinline]
+        variant: [default, nolto-os-noinline, nolto-o1-noinline]
         include:
           - variant: default
             opt: ""
             nolto: ""
             cflags: "-fno-vectorize -fno-slp-vectorize --profiling-funcs"
-          - variant: nolto
-            opt: ""
-            nolto: "yes"
-            cflags: "-fno-vectorize -fno-slp-vectorize --profiling-funcs"
           - variant: nolto-os-noinline
             opt: "-Os"
             nolto: "yes"
             cflags: "-fno-vectorize -fno-slp-vectorize -Os -fno-inline-functions --profiling-funcs"
+          - variant: nolto-o1-noinline
+            opt: "-O1"
+            nolto: "yes"
+            cflags: "-fno-vectorize -fno-slp-vectorize -O1 -fno-inline-functions --profiling-funcs"
 
     # Keep Emscripten's automatic vectorizers off. Explicit -msimd128 and
     # other unsupported opt-ins are removed from the project's build scripts below.
@@ -328,24 +329,40 @@ jobs:
         if: steps.browser-build.outcome == 'success'
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Cache Spider CLI
+      - name: Cache patched Spider CLI
         if: steps.browser-build.outcome == 'success'
         id: spider-cache
         uses: actions/cache@v4
         with:
           path: ~/.cargo/bin/spider-cli
-          key: spider-cli-stable-${{ runner.os }}-v1
+          key: spider-cli-patched-${{ runner.os }}-v1
 
-      - name: Install Spider CLI
+      # Spider's Luau backend only allows 16,384 spilled values per function
+      # ("spill N exceeds maximum size class"). SRB2 has functions that need more,
+      # so add two bigger size classes to the compiler AND to its Luau runtime.
+      - name: Build patched Spider CLI
         if: steps.browser-build.outcome == 'success' && steps.spider-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
-          cargo install --branch stable --git https://github.com/SovereignSatellite/Spider spider-cli
+          git clone --depth 1 --branch stable https://github.com/SovereignSatellite/Spider "$RUNNER_TEMP/spider-src"
+          cd "$RUNNER_TEMP/spider-src"
+
+          sed -i 's/const SIZE_CLASSES: \[u16; 7\] = \[0, 16, 64, 256, 1024, 4096, 16384\];/const SIZE_CLASSES: [u16; 9] = [0, 16, 64, 256, 1024, 4096, 16384, 32768, 65535];/' \
+            Targets/Luau/Builder/src/emitter.rs
+          sed -i 's/^\t\[16384\] = {},$/\t[16384] = {},\n\t[32768] = {},\n\t[65535] = {},/' \
+            Targets/Luau/Printer/runtime/core/stack.luau
+
+          grep -q '32768, 65535' Targets/Luau/Builder/src/emitter.rs || { echo "emitter patch did not apply"; exit 1; }
+          grep -q '\[65535\]' Targets/Luau/Printer/runtime/core/stack.luau || { echo "runtime patch did not apply"; exit 1; }
+
+          cargo install --path CLI --force
+          spider-cli --help
 
       - name: Translate browser WASM with Spider
         id: spider
         if: steps.browser-build.outcome == 'success'
+        continue-on-error: ${{ matrix.variant == 'default' }}
         shell: bash
         run: |
           set -uo pipefail
