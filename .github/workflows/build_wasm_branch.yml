@@ -17,24 +17,28 @@ jobs:
     timeout-minutes: 120
 
     # Spider can only translate functions with fewer than 65,535 basic blocks.
-    # Three builds run side by side so one run tells us which settings fit:
-    #   default       = your current settings (plus function names for diagnostics)
-    #   os-noinline   = -Os, only inline functions marked `inline`
-    #   o1-noinline   = -O1, only inline functions marked `inline`
+    # Your build uses -flto -O3, which merges code into giant functions, so three
+    # builds run side by side and one run tells us which settings fit:
+    #   default            = your current settings (plus function names for diagnostics)
+    #   nolto              = same, but with -flto removed
+    #   nolto-os-noinline  = -flto removed, -Os, only inline functions marked `inline`
     strategy:
       fail-fast: false
       matrix:
-        variant: [default, os-noinline, o1-noinline]
+        variant: [default, nolto, nolto-os-noinline]
         include:
           - variant: default
             opt: ""
+            nolto: ""
             cflags: "-fno-vectorize -fno-slp-vectorize --profiling-funcs"
-          - variant: os-noinline
+          - variant: nolto
+            opt: ""
+            nolto: "yes"
+            cflags: "-fno-vectorize -fno-slp-vectorize --profiling-funcs"
+          - variant: nolto-os-noinline
             opt: "-Os"
+            nolto: "yes"
             cflags: "-fno-vectorize -fno-slp-vectorize -Os -fno-inline-functions --profiling-funcs"
-          - variant: o1-noinline
-            opt: "-O1"
-            cflags: "-fno-vectorize -fno-slp-vectorize -O1 -fno-inline-functions --profiling-funcs"
 
     # Keep Emscripten's automatic vectorizers off. Explicit -msimd128 and
     # other unsupported opt-ins are removed from the project's build scripts below.
@@ -125,6 +129,21 @@ jobs:
               \( -name '*.sh' -o -name '*.cmake' -o -name 'CMakeLists.txt' \) \
               -print0
           )
+
+      - name: Remove LTO for this variant
+        if: matrix.nolto == 'yes'
+        shell: bash
+        run: |
+          set -euo pipefail
+          while IFS= read -r -d '' file; do
+            sed -i -E 's/ -flto(=(thin|full|auto))?//g' "$file"
+          done < <(
+            find . -path './.git' -prune -o -type f \
+              \( -name '*.sh' -o -name '*.cmake' -o -name 'CMakeLists.txt' \) \
+              -print0
+          )
+          echo "Remaining -flto occurrences in build-wasm.sh (should be none):"
+          grep -c -- '-flto' build-wasm.sh || true
 
       - name: Record optimization and memory flags found in build files
         shell: bash
