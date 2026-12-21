@@ -26,7 +26,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
  *
  * @copyright 2026 Jason Mulligan <jason.mulligan@avoidwork.com>
  * @license BSD-3-Clause
- * @version 11.0.38
+ * @version 11.0.39
  */
 
 /**
